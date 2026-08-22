@@ -175,7 +175,7 @@
     "zod": "^4.1.13"
   },
   "peerDependencies": {
-    "@strands-agents/sdk": ">=1.5.0",
+    "@strands-agents/sdk": ">=0.0.1-development",
     "ai": ">=6.0.0-beta",
     "playwright": ">=1.56.0",
     "react": ">=18.0.0",
