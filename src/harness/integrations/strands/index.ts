@@ -8,7 +8,7 @@
 
 export { AgentCoreHarnessAgent } from './agent.js'
 
-export type { AgentCoreHarnessAgentConfig } from './types.js'
+export type { AgentCoreHarnessAgentConfig, AgentCoreHarnessInvocationOverrides } from './types.js'
 export type {
   AgentCoreHarnessResultEvent,
   AgentCoreHarnessStreamEvent,

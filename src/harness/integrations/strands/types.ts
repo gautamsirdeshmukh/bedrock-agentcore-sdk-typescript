@@ -1,9 +1,15 @@
-import type { BedrockAgentCoreClient } from '@aws-sdk/client-bedrock-agentcore'
+import type { BedrockAgentCoreClient, InvokeHarnessRequest } from '@aws-sdk/client-bedrock-agentcore'
+import type { BedrockAgentCoreControlClient } from '@aws-sdk/client-bedrock-agentcore-control'
+import type { InterventionHandler, Sandbox, ToolList } from '@strands-agents/sdk'
+
+/** Per-invocation Harness fields that may override the deployed Harness configuration. */
+export type AgentCoreHarnessInvocationOverrides = Omit<
+  InvokeHarnessRequest,
+  'harnessArn' | 'runtimeSessionId' | 'messages'
+>
 
 /**
- * Config for an experimental {@link AgentCoreHarnessAgent}.
- *
- * @experimental
+ * Config for an {@link AgentCoreHarnessAgent}.
  */
 export interface AgentCoreHarnessAgentConfig {
   /** ARN of the deployed AgentCore Harness. */
@@ -21,6 +27,24 @@ export interface AgentCoreHarnessAgentConfig {
   /** Optional description surfaced to Strands multi-agent primitives. */
   readonly description?: string
 
-  /** Pre-constructed AgentCore data-plane client configured with `maxAttempts: 1`. */
+  /** Pre-constructed AgentCore data-plane client. */
   readonly client?: BedrockAgentCoreClient
+
+  /** Pre-constructed AgentCore control-plane client used to load deployed Harness tools. */
+  readonly controlClient?: BedrockAgentCoreControlClient
+
+  /** Native `InvokeHarness` fields applied to every invocation by this adapter. */
+  readonly invocation?: AgentCoreHarnessInvocationOverrides
+
+  /**
+   * Local Strands tools translated into dynamic Harness inline functions and executed client-side.
+   * They are merged with the deployed Harness tools for each invocation.
+   */
+  readonly tools?: ToolList
+
+  /** Tool lifecycle intervention handlers applied to local inline-function callbacks. */
+  readonly interventions?: InterventionHandler[]
+
+  /** Sandbox exposed to local inline-function callbacks. */
+  readonly sandbox?: Sandbox
 }

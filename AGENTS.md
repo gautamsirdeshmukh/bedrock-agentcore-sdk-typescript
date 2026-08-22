@@ -47,6 +47,7 @@ bedrock-agentcore-sdk-typescript/
 │   │           ├── agent.ts      # AgentCoreHarnessAgent implementation
 │   │           ├── events.ts     # Harness stream event wrappers
 │   │           ├── index.ts      # Harness Strands integration exports
+│   │           ├── model.ts      # InvokeHarness to Strands model adapter
 │   │           ├── stream-decoder.ts  # InvokeHarness stream to Strands message
 │   │           └── types.ts      # Harness adapter type definitions
 │   ├── runtime/                  # Runtime server for hosting agents
@@ -106,6 +107,7 @@ bedrock-agentcore-sdk-typescript/
 ├── tests_integ/                  # Integration tests
 │   ├── browser.test.ts           # Browser integration tests
 │   ├── code-interpreter.test.ts  # Code interpreter integration tests
+│   ├── harness-strands.test.ts   # Live Harness and inline-function integration tests
 │   ├── runtime.test.ts           # Runtime server integration tests
 │   ├── setup.ts                  # Test setup utilities and helpers
 │   └── vercel-ai-agent.test.ts   # Vercel AI integration tests

@@ -1,60 +1,67 @@
-import { BedrockAgentCoreClient, InvokeHarnessCommand } from '@aws-sdk/client-bedrock-agentcore'
+import { BedrockAgentCoreClient, type InvokeHarnessStreamOutput } from '@aws-sdk/client-bedrock-agentcore'
+import { BedrockAgentCoreControlClient } from '@aws-sdk/client-bedrock-agentcore-control'
 import {
+  AfterInvocationEvent,
+  Agent,
   AgentResult,
+  BeforeToolsEvent,
   ConcurrentInvocationError,
-  ContextWindowOverflowError,
-  MaxTokensError,
-  ModelError,
-  ModelThrottledError,
+  InterventionHandler,
+  MessageAddedEvent,
 } from '@strands-agents/sdk'
-import type { ContentBlock, ContentBlockData, InvokeArgs, InvokeOptions, MessageData } from '@strands-agents/sdk'
-import {
-  AgentCoreHarnessResultEvent,
-  AgentCoreHarnessStreamUpdateEvent,
-  type AgentCoreHarnessStreamEvent,
-} from './events.js'
-import { HarnessStreamDecoder } from './stream-decoder.js'
+import type { InvokeArgs, InvokeOptions, Message, ToolResultBlock } from '@strands-agents/sdk'
+import { AgentCoreHarnessResultEvent, AgentCoreHarnessStreamUpdateEvent } from './events.js'
+import type { AgentCoreHarnessStreamEvent } from './events.js'
+import { HarnessModel } from './model.js'
 import type { AgentCoreHarnessAgentConfig } from './types.js'
 
 const DEFAULT_MAX_ATTEMPTS = 1
-const CONTEXT_WINDOW_OVERFLOW_MESSAGES = [
-  'input is too long for requested model',
-  'input length and `max_tokens` exceed context limit',
-  'too many total text bytes',
-  'prompt is too long',
-]
 
 /**
  * Adapts one deployed [AgentCore Harness](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/harness.html)
  * to the Strands `InvokableAgent` interface, so a Harness composes into a Strands `Graph`.
  *
- * Each call sends one non-empty text message through `InvokeHarness`; message history contributes only
- * its latest user message.
- *
- * The deployed Harness owns its model, system prompt, tools, skills, memory, limits, and agent loop, and
- * runs tool calls inside its own microVM. Reuse one `runtimeSessionId` to continue a conversation.
- *
- * @experimental
+ * The deployed Harness owns its model, system prompt, tools, skills, memory, limits, and server-side
+ * agent loop. Local Strands tools registered through `tools` are translated into per-invocation
+ * Harness `inline_function` definitions and merged with the deployed tools. Strands owns local tool
+ * execution, interventions, and human-in-the-loop interrupt/resume behavior.
  *
  * @example
  * ```typescript
  * import { randomUUID } from 'node:crypto'
+ * import { FunctionTool } from '@strands-agents/sdk'
  * import { AgentCoreHarnessAgent } from 'bedrock-agentcore/experimental/harness/strands'
+ *
+ * const getWeather = new FunctionTool({
+ *   name: 'get_weather',
+ *   description: 'Get the current weather',
+ *   inputSchema: {
+ *     type: 'object',
+ *     properties: { city: { type: 'string' } },
+ *     required: ['city'],
+ *   },
+ *   callback: async (input) => {
+ *     const { city } = input as { city: string }
+ *     return fetchWeather(city)
+ *   },
+ * })
  *
  * const agent = new AgentCoreHarnessAgent({
  *   harnessArn: process.env.AGENTCORE_HARNESS_ARN!,
  *   runtimeSessionId: randomUUID(),
+ *   tools: [getWeather],
  * })
  *
- * const result = await agent.invoke('Tell me about your local environment.')
+ * const result = await agent.invoke('What is the weather in Seattle?')
  * console.log(result.toString())
  * ```
  */
 export class AgentCoreHarnessAgent {
-  private readonly _client: BedrockAgentCoreClient
-  private readonly _harnessArn: string
-  private readonly _runtimeSessionId: string
+  private readonly _agent: Agent
+  private readonly _model: HarnessModel
   private _isInvoking = false
+  private _cancelRequested = false
+  private _cancelledToolResults: Message | undefined
 
   /** Identifier unique to this Harness session. */
   readonly id: string
@@ -68,25 +75,53 @@ export class AgentCoreHarnessAgent {
   /**
    * Creates a Harness adapter.
    *
-   * @param config - Harness identity, session, and optional AgentCore client
+   * @param config - Harness identity, dynamic inline-function tools, and optional client configuration
    */
   constructor(config: AgentCoreHarnessAgentConfig) {
-    this._harnessArn = config.harnessArn
-    this._runtimeSessionId = config.runtimeSessionId
     this.id = config.id ?? `${config.harnessArn}:${config.runtimeSessionId}`
     if (config.name !== undefined) this.name = config.name
     if (config.description !== undefined) this.description = config.description
 
-    // AgentCore owns Harness ARN and session-ID validation.
-    this._client = config.client ?? new BedrockAgentCoreClient({ maxAttempts: DEFAULT_MAX_ATTEMPTS })
+    // Harness identifiers are validated by AgentCore, not here: the service owns the ARN and
+    // session-ID formats, and duplicating them client-side would reject valid future shapes.
+    const client = config.client ?? new BedrockAgentCoreClient({ maxAttempts: DEFAULT_MAX_ATTEMPTS })
+    const controlClient = config.controlClient ?? new BedrockAgentCoreControlClient({})
+    assertSupportedInterventions(config.interventions)
+
+    this._model = new HarnessModel({
+      client,
+      controlClient,
+      harnessArn: config.harnessArn,
+      runtimeSessionId: config.runtimeSessionId,
+      ...(config.invocation !== undefined && { invocation: config.invocation }),
+    })
+    this._agent = new Agent({
+      model: this._model,
+      id: this.id,
+      printer: false,
+      retryStrategy: null,
+      tools: config.tools ?? [],
+      ...(config.sandbox !== undefined && { sandbox: config.sandbox }),
+      ...(this.name !== undefined && { name: this.name }),
+      ...(this.description !== undefined && { description: this.description }),
+      ...(config.interventions !== undefined && { interventions: config.interventions }),
+    })
+    this._agent.addHook(BeforeToolsEvent, () => this._cancelPendingTools())
+    this._agent.addHook(MessageAddedEvent, (event) => this._captureCancelledToolResults(event))
+    this._agent.addHook(AfterInvocationEvent, (event) => this._resumeCancelledInlineFunction(event))
   }
 
   /**
-   * Invokes the deployed Harness and returns its final result.
+   * Invokes the deployed Harness, executes requested inline functions locally, and returns the final
+   * result.
    *
-   * @param args - Non-empty text as a string, text blocks, or message history
+   * @param args - Text, message input, or interrupt responses for a paused inline function
    * @param options - Cancellation and invocation state; other options are unsupported
-   * @returns Final Harness result
+   * @returns Final Harness result after all local inline-function callbacks complete
+   * @throws {@link https://strandsagents.com | ConcurrentInvocationError} If this instance is already invoking
+   * @throws TypeError If input or invocation options are unsupported
+   * @throws {@link https://strandsagents.com | ModelThrottledError} If AgentCore reports throttling
+   * @throws {@link https://strandsagents.com | ModelError} If AgentCore or the Harness stream fails
    */
   async invoke(args: InvokeArgs, options?: InvokeOptions): Promise<AgentResult> {
     const generator = this.stream(args, options)
@@ -98,178 +133,204 @@ export class AgentCoreHarnessAgent {
   }
 
   /**
-   * Streams one `InvokeHarness` request.
+   * Streams every raw event from all Harness requests in the turn, followed by one final result event.
    *
-   * @param args - Non-empty text as a string, text blocks, or message history
+   * A turn can contain multiple Harness requests when an inline function executes locally. Events from
+   * every request are yielded in arrival order under the same `runtimeSessionId`.
+   *
+   * @param args - Text, message input, or interrupt responses for a paused inline function
    * @param options - Cancellation and invocation state; other options are unsupported
    * @returns Raw Harness events followed by the final result event and generator return value
+   * @throws {@link https://strandsagents.com | ConcurrentInvocationError} If this instance is already invoking
+   * @throws TypeError If input or invocation options are unsupported
+   * @throws {@link https://strandsagents.com | ModelThrottledError} If AgentCore reports throttling
+   * @throws {@link https://strandsagents.com | ModelError} If AgentCore or the Harness stream fails
    */
-  stream(
+  async *stream(
     args: InvokeArgs,
     options?: InvokeOptions
   ): AsyncGenerator<AgentCoreHarnessStreamEvent, AgentResult, undefined> {
+    this._acquireLock()
+    this._cancelRequested = false
+    this._cancelledToolResults = undefined
+    let generator: ReturnType<Agent['stream']> | undefined
+    let completed = false
+    const rawEvents = new RawEventQueue()
     const transportAbortController = new AbortController()
-    const generator = this._stream(args, options, transportAbortController)
-    const close = generator.return.bind(generator)
-    const fail = generator.throw.bind(generator)
+    const cancelSignal = options?.cancelSignal
+    const cancelInvocation = (): void => {
+      this._cancelRequested = true
+      if (this._model.isInvokingHarness) {
+        transportAbortController.abort()
+      } else {
+        this._agent.cancel()
+      }
+    }
+    try {
+      assertSupportedInvocation(args, options)
+      if (cancelSignal?.aborted) {
+        this._cancelRequested = true
+        transportAbortController.abort()
+      } else {
+        cancelSignal?.addEventListener('abort', cancelInvocation, { once: true })
+      }
+      this._model.resetInvocationState(transportAbortController.signal, (event) => rawEvents.push(event))
 
-    generator.return = (
-      value: AgentResult | PromiseLike<AgentResult>
-    ): Promise<IteratorResult<AgentCoreHarnessStreamEvent, AgentResult>> => {
-      transportAbortController.abort()
-      return close(value)
+      generator = this._agent.stream(args, withoutCancelSignal(options))
+      let emittedResult: AgentResult | undefined
+      let agentOutcome = generator.next().then((next) => ({ type: 'agent' as const, next }))
+
+      while (true) {
+        const outcome = await Promise.race([agentOutcome, rawEvents.wait().then(() => ({ type: 'raw' as const }))])
+        yield* rawEventUpdates(rawEvents.drain())
+
+        if (outcome.type === 'raw') continue
+        if (outcome.next.done) {
+          const result = emittedResult ?? outcome.next.value
+          completed = true
+          yield new AgentCoreHarnessResultEvent({ result })
+          return result
+        }
+
+        if (outcome.next.value.type === 'agentResultEvent') {
+          emittedResult = outcome.next.value.result
+        }
+        agentOutcome = generator.next().then((next) => ({ type: 'agent' as const, next }))
+      }
+    } catch (error) {
+      yield* rawEventUpdates(rawEvents.drain())
+      throw error
+    } finally {
+      cancelSignal?.removeEventListener('abort', cancelInvocation)
+      try {
+        if (generator !== undefined && !completed) {
+          transportAbortController.abort()
+        }
+        if (generator !== undefined && !completed) {
+          await generator.return(undefined as never)
+        }
+      } finally {
+        this._model.clearInvocationState()
+        this._isInvoking = false
+      }
     }
-    generator.throw = (error?: unknown): Promise<IteratorResult<AgentCoreHarnessStreamEvent, AgentResult>> => {
-      transportAbortController.abort()
-      return fail(error)
-    }
-    return generator
   }
 
-  private async *_stream(
-    args: InvokeArgs,
-    options: InvokeOptions | undefined,
-    transportAbortController: AbortController
-  ): AsyncGenerator<AgentCoreHarnessStreamEvent, AgentResult, undefined> {
+  private _acquireLock(): void {
     if (this._isInvoking) {
       throw new ConcurrentInvocationError(
-        'AgentCoreHarnessAgent is already processing an invocation. Wait for the current invoke() or stream() call to complete before invoking again.'
+        'AgentCoreHarnessAgent is already processing an invocation. ' +
+          'Wait for the current invoke() or stream() call to complete before invoking again.'
       )
     }
     this._isInvoking = true
-    const invocationState = options?.invocationState ?? {}
-    const abortSignal = options?.cancelSignal
-      ? AbortSignal.any([transportAbortController.signal, options.cancelSignal])
-      : transportAbortController.signal
-    const decoder = new HarnessStreamDecoder()
+  }
 
+  private _captureCancelledToolResults(event: MessageAddedEvent): void {
+    if (!this._cancelRequested || !this._model.hasPendingInlineFunctions || event.message.role !== 'user') return
+
+    const toolResults = event.message.content.filter(
+      (block): block is ToolResultBlock => block.type === 'toolResultBlock'
+    )
+    if (toolResults.length === event.message.content.length && toolResults.length > 0) {
+      this._cancelledToolResults = event.message
+    }
+  }
+
+  private _cancelPendingTools(): void {
+    if (this._cancelRequested) this._agent.cancel()
+  }
+
+  private _resumeCancelledInlineFunction(event: AfterInvocationEvent): void {
+    if (!this._cancelRequested || !this._model.hasPendingInlineFunctions) return
+
+    event.resume = this._model.cancellationContinuation(this._cancelledToolResults)
+    this._cancelledToolResults = undefined
+  }
+}
+
+class RawEventQueue {
+  private readonly _events: RawEventEntry[] = []
+  private _ready: Promise<void> | undefined
+  private _resolveReady: (() => void) | undefined
+
+  async push(event: InvokeHarnessStreamOutput): Promise<void> {
+    let markConsumed: () => void = () => {}
+    const consumed = new Promise<void>((resolve) => {
+      markConsumed = resolve
+    })
+    this._events.push({ event, markConsumed })
+    this._resolveReady?.()
+    await consumed
+  }
+
+  drain(): RawEventEntry[] {
+    const events = this._events.splice(0)
+    this._ready = undefined
+    this._resolveReady = undefined
+    return events
+  }
+
+  wait(): Promise<void> {
+    if (this._events.length > 0) return Promise.resolve()
+    this._ready ??= new Promise((resolve) => {
+      this._resolveReady = resolve
+    })
+    return this._ready
+  }
+}
+
+interface RawEventEntry {
+  event: InvokeHarnessStreamOutput
+  markConsumed: () => void
+}
+
+function* rawEventUpdates(events: RawEventEntry[]): Generator<AgentCoreHarnessStreamUpdateEvent, void, undefined> {
+  for (const { event, markConsumed } of events) {
     try {
-      const text = textFromInvokeArgs(args)
-      if (options?.structuredOutputSchema !== undefined) {
-        throw new TypeError('InvokeOptions.structuredOutputSchema is not supported by AgentCoreHarnessAgent.')
-      }
-      if (options?.limits !== undefined) {
-        throw new TypeError('InvokeOptions.limits is not supported by AgentCoreHarnessAgent.')
-      }
-
-      if (!abortSignal.aborted) {
-        const maxAttempts = await this._client.config.maxAttempts()
-        if (maxAttempts !== DEFAULT_MAX_ATTEMPTS) {
-          throw new TypeError(
-            `AgentCoreHarnessAgent requires an AgentCore client configured with maxAttempts: 1; received ${maxAttempts}.`
-          )
-        }
-
-        try {
-          const response = await this._client.send(
-            new InvokeHarnessCommand({
-              harnessArn: this._harnessArn,
-              runtimeSessionId: this._runtimeSessionId,
-              messages: [{ role: 'user', content: [{ text }] }],
-            }),
-            { abortSignal }
-          )
-          for await (const chunk of response.stream ?? []) {
-            if (abortSignal.aborted) break
-
-            const streamError = chunk.internalServerException ?? chunk.validationException ?? chunk.runtimeClientError
-            if (streamError) throw streamError
-
-            const event = chunk as AgentCoreHarnessStreamUpdateEvent['event']
-            yield new AgentCoreHarnessStreamUpdateEvent(event)
-            decoder.accept(event)
-          }
-        } catch (error) {
-          if (!abortSignal.aborted) throw normalizeHarnessError(error)
-        }
-      }
-
-      const decoded = decoder.complete(abortSignal.aborted ? 'cancelled' : undefined)
-      if (!abortSignal.aborted) throwIfUnrecoverable(decoded.stopReason, decoded.message)
-      const result = new AgentResult({
-        stopReason: decoded.stopReason,
-        lastMessage: decoded.message,
-        invocationState,
-      })
-      yield new AgentCoreHarnessResultEvent({ result })
-      return result
+      yield new AgentCoreHarnessStreamUpdateEvent(event as AgentCoreHarnessStreamUpdateEvent['event'])
     } finally {
-      this._isInvoking = false
+      markConsumed()
     }
   }
 }
 
-function textFromInvokeArgs(args: InvokeArgs): string {
-  if (args.length === 0) throw new TypeError('AgentCoreHarnessAgent input must contain non-empty text.')
-  if (typeof args === 'string') return args
-
-  const first = args[0]!
-  if ('interruptResponse' in first) {
-    throw new TypeError('AgentCoreHarnessAgent does not support interrupt response input.')
+function assertSupportedInvocation(args: InvokeArgs, options: InvokeOptions | undefined): void {
+  if (typeof args === 'string' && args.length === 0) {
+    throw new TypeError('AgentCoreHarnessAgent input must contain non-empty text.')
   }
-
-  if ('role' in first) {
-    // Message history: the Harness owns conversation state under `runtimeSessionId`, so only the
-    // newest user message is sent. Replaying earlier turns would duplicate them server-side.
-    const latestUserMessage = Array.from(args as MessageData[])
-      .reverse()
-      .find((message) => message.role === 'user')
-    if (latestUserMessage === undefined) {
-      throw new TypeError('AgentCoreHarnessAgent message input must include at least one user message.')
-    }
-    return textFromContentBlocks(latestUserMessage.content)
+  if (Array.isArray(args) && args.length === 0) {
+    throw new TypeError('AgentCoreHarnessAgent input must contain non-empty text.')
   }
-
-  return textFromContentBlocks(args as ContentBlock[] | ContentBlockData[])
+  if (typeof args !== 'string' && !Array.isArray(args)) {
+    throw new TypeError('AgentCoreHarnessAgent does not support checkpoint resume input.')
+  }
+  if (options?.structuredOutputSchema !== undefined) {
+    throw new TypeError('InvokeOptions.structuredOutputSchema is not supported by AgentCoreHarnessAgent.')
+  }
+  if (options?.limits !== undefined) {
+    throw new TypeError('InvokeOptions.limits is not supported by AgentCoreHarnessAgent.')
+  }
 }
 
-function textFromContentBlocks(blocks: ContentBlock[] | ContentBlockData[]): string {
-  const text: string[] = []
-  for (const value of blocks) {
-    if ('type' in value && value.type !== 'textBlock') {
-      throw new TypeError(`AgentCoreHarnessAgent accepts only text content blocks; received ${value.type}.`)
-    }
-    if (!('text' in value)) {
-      throw new TypeError('AgentCoreHarnessAgent accepts only text content blocks.')
-    }
-    text.push(value.text)
-  }
-  const joined = text.join('\n')
-  if (joined.length === 0) throw new TypeError('AgentCoreHarnessAgent input must contain non-empty text.')
-  return joined
-}
-
-function throwIfUnrecoverable(stopReason: AgentResult['stopReason'], message: AgentResult['lastMessage']): void {
-  switch (stopReason) {
-    case 'maxTokens':
-      throw new MaxTokensError(
-        'Model reached maximum token limit. This is an unrecoverable state that requires intervention.',
-        message
+function assertSupportedInterventions(interventions: InterventionHandler[] | undefined): void {
+  for (const intervention of interventions ?? []) {
+    const unsupportedMethods = (['beforeInvocation', 'beforeModelCall', 'afterModelCall'] as const).filter(
+      (method) => intervention[method] !== InterventionHandler.prototype[method]
+    )
+    if (unsupportedMethods.length > 0) {
+      throw new TypeError(
+        `AgentCoreHarnessAgent intervention '${intervention.name}' overrides unsupported lifecycle methods: ` +
+          `${unsupportedMethods.join(', ')}. Only beforeToolCall and afterToolCall are supported.`
       )
-    case 'interrupted':
-    case 'malformedModelOutput':
-    case 'malformedToolUse':
-      throw new ModelError(`Harness ended the turn with an unrecoverable stop reason: ${stopReason}`)
-    case 'toolUse':
-    case 'toolResult':
-    case 'pauseTurn':
-      throw new ModelError(
-        `AgentCoreHarnessAgent cannot complete a Harness continuation with stop reason: ${stopReason}`
-      )
+    }
   }
 }
 
-function normalizeHarnessError(error: unknown): ModelError {
-  if (error instanceof ModelError) return error
+function withoutCancelSignal(options: InvokeOptions | undefined): InvokeOptions | undefined {
+  if (options === undefined) return undefined
 
-  const message =
-    typeof error === 'object' && error !== null && 'message' in error ? String(error.message) : String(error)
-  if (error instanceof Error && error.name === 'ThrottlingException') {
-    return new ModelThrottledError(message, { cause: error })
-  }
-  const normalizedMessage = message.toLowerCase()
-  if (CONTEXT_WINDOW_OVERFLOW_MESSAGES.some((phrase) => normalizedMessage.includes(phrase))) {
-    return new ContextWindowOverflowError(message)
-  }
-  return new ModelError(message, { cause: error })
+  const agentOptions = { ...options }
+  delete agentOptions.cancelSignal
+  return agentOptions
 }
